@@ -1,5 +1,7 @@
 # Multi-Head NLP Router
 
+Intent parsing for routing of intents. The service accepts a prompt (a simple user request) and returns a parsed intent that can be passed to all agents or routed to specific agents. Training data is downloaded generic training data; this is a **generic** solution. For production use, the models should be trained with your own data. See the training data (e.g. `data/training/`) for examples. The intent model uses 150 fine-grained intents (CLINC150) that can be binned into 10 domains (e.g. banking, travel, work, small_talk) for routing.
+
 One shared embedding model (Sentence Transformers) plus multiple lightweight classifier heads: intent routing, sentiment, moderation, and keyword extraction. The embedding is computed once per message and reused by all heads.
 
 ## Stack
@@ -15,12 +17,15 @@ One shared embedding model (Sentence Transformers) plus multiple lightweight cla
 
 ```bash
 # Create venv and install
-python3.11 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate   # or .venv\Scripts\activate on Windows
 pip install -e .
 
 # Optional: spaCy English model for better keywords
 python -m spacy download en_core_web_sm
+
+# Optional: install dev dependencies to run tests (pytest, etc.)
+pip install -e ".[dev]"
 ```
 
 Without the spaCy model, keyword extraction falls back to simple tokenization.
@@ -40,9 +45,18 @@ Run from project root with venv activated.
 | **Train sentiment head** | `python -m src.training.train_sentiment --data data/training/sentiment.json --output-dir models/classifiers/sentiment` |
 | **Train moderation head** | `python -m src.training.train_moderation --data data/training/moderation.json --output-dir models/classifiers/moderation` |
 | **Train emotion head** | `python -m src.training.train_emotion --data data/training/emotion.json --output-dir models/classifiers/emotion` |
+| **Train all heads** | Run the four train commands above (intent, sentiment, moderation, emotion), then `write_intent_bins`. There is no single “train all” script; each head must be trained independently. |
 | **Generate intent bins** (150 → 10 domains) | `python -m src.training.write_intent_bins` |
 | **Run API server** | `uvicorn src.api.server:app --reload --host 0.0.0.0 --port 8000` |
-| **Run tests** | `pytest tests/ -v` |
+| **Run tests** | `pytest tests/ -v` (requires dev deps: `pip install -e ".[dev]"`) |
+
+There is no single “train all” command. Each head (intent, sentiment, moderation, emotion) is trained by its own script; run the four train commands above in sequence, then run `write_intent_bins` if you use intent binning.
+
+### Tests (unit / integration)
+
+The `tests/` directory holds **unit and integration tests**: API endpoints (`/health`, `/infer-with-entity-id`, `/extract-entity-id`, `/infer-without-entity-id`), pipeline output shape, embedding dimension, and entity extraction. These are **not** model quality or accuracy tests. To run them: `pytest tests/ -v` (requires `pip install -e ".[dev]"`).
+
+**Model validation** (e.g. validation accuracy) is done **inside each training run**: each train script splits the data, fits on a train set, and reports accuracy on a held-out validation set. There is no separate "validate models" or "test models" command.
 
 ## Project layout
 
@@ -104,63 +118,61 @@ This writes `models/classifiers/intent/bins.json`. The API then returns **intent
 uvicorn src.api.server:app --reload --host 0.0.0.0 --port 8000
 ```
 
-- **POST /analyze**  
-  Body: `{"message": "...", "previous_agent": "..." (optional), "include_embedding": false (optional)}`  
-  Response: `intent`, `confidence`, `intent_raw`, `sentiment`, `keywords`, `moderation`, `toxicity`, `emotion`, `emotion_confidence`. If binning is used, `intent` is the domain (e.g. `travel`) and `intent_raw` is the classifier label (e.g. `intent_50`). If `include_embedding` is `true`, the response also includes `embedding` (384 floats).
+- **POST /infer-with-entity-id** — Full pipeline: **extract entity IDs from the message, then run inference**. Entity IDs are extracted from the message text (regex-based), passed as context into the inference pipeline, and returned in the response under `entityIds`. Response: all inference fields plus `entityIds: { formId?, accountId?, orgId?, fieldId?, mergeId?, dateRange? }`. Body: `{"message": "...", "previous_agent": "..." (optional), "include_embedding": false (optional)}`.
 
-- **GET /health**  
-  Returns `{"status": "ok"}`.
+- **POST /extract-entity-id** — Entity extraction only (no ML). Body: `{"message": "..."}`. Response: `{ "entityIds": { ... } }` with any extracted formId, accountId, orgId, fieldId, mergeId, dateRange.
+
+- **POST /infer-without-entity-id** — Inference only (no entity extraction). Body: `{"message": "...", "previous_agent": "..." (optional)}`. Response: intent, sentiment, moderation, emotion, keywords only. Does **not** include `entityIds`; use **POST /infer-with-entity-id** when you want both.
+
+- **GET /health** — Returns `{"status": "ok"}`.
+
+### Entity extraction (entityIds)
+
+Entity IDs are extracted from the message text (regex-based). For **POST /infer-with-entity-id**, we extract entities from the message first, then pipe that context into inference and return it under `entityIds`. Supported keys (all optional in the response):
+
+| Entity     | Example phrase in message      | Key in entityIds |
+|------------|---------------------------------|------------------|
+| Form ID    | "form id 123", "form 123"       | `formId`         |
+| Account ID | "account id 42", "account 42"   | `accountId`      |
+| Organization ID | "organization id 7", "org id 7" | `orgId`     |
+| Field ID   | "field id 5", "field 5"         | `fieldId`       |
+| Merge ID   | "merge id 99", "merge 99"       | `mergeId`       |
+| Date range | "past two weeks", "last 7 days" | `dateRange`     |
 
 ### Example requests (curl)
 
-**Basic analyze**
+**POST /infer-with-entity-id** (3 examples; each message includes entity phrases so the response `entityIds` is populated)
 ```bash
-curl -s -X POST http://localhost:8000/analyze \
+curl -s -X POST http://localhost:8000/infer-with-entity-id \
   -H "Content-Type: application/json" \
-  -d '{"message": "I need help with my last order", "previous_agent": "sales_bot"}'
+  -d '{"message": "What is my account balance for account id 42?"}'
+
+curl -s -X POST http://localhost:8000/infer-with-entity-id \
+  -H "Content-Type: application/json" \
+  -d '{"message": "I need help with form id 555 for the last 7 days"}'
+
+curl -s -X POST http://localhost:8000/infer-with-entity-id \
+  -H "Content-Type: application/json" \
+  -d '{"message": "I am not sure what I need for form id 999"}'
 ```
 
-**Health check**
+**POST /extract-entity-id** (entity IDs only)
 ```bash
-curl -s http://localhost:8000/health
+curl -s -X POST http://localhost:8000/extract-entity-id \
+  -H "Content-Type: application/json" \
+  -d '{"message": "I need a report for form id 12332 and organization id 7 for the past two weeks"}'
 ```
 
-**Higher-confidence intent (CLINC150-style)**
+**POST /infer-without-entity-id** (ML only, no entityIds)
 ```bash
-# Weather
-curl -s -X POST http://localhost:8000/analyze \
+curl -s -X POST http://localhost:8000/infer-without-entity-id \
   -H "Content-Type: application/json" \
   -d '{"message": "What is the weather like today?"}'
-
-# Greeting
-curl -s -X POST http://localhost:8000/analyze \
-  -H "Content-Type: application/json" \
-  -d '{"message": "Hi there, good morning!"}'
-
-# Restaurant reservation
-curl -s -X POST http://localhost:8000/analyze \
-  -H "Content-Type: application/json" \
-  -d '{"message": "I want to make a reservation for two at 7pm"}'
 ```
 
-**Strong sentiment / emotion (TweetEval-style)**
+**GET /health**
 ```bash
-# Positive + joy
-curl -s -X POST http://localhost:8000/analyze \
-  -H "Content-Type: application/json" \
-  -d '{"message": "This is absolutely amazing, I love it!"}'
-
-# Negative + anger/frustration
-curl -s -X POST http://localhost:8000/analyze \
-  -H "Content-Type: application/json" \
-  -d '{"message": "This is so frustrating and terrible"}'
-```
-
-**Include the 384-dim embedding in the response**
-```bash
-curl -s -X POST http://localhost:8000/analyze \
-  -H "Content-Type: application/json" \
-  -d '{"message": "Hello!", "include_embedding": true}'
+curl -s http://localhost:8000/health
 ```
 
 ## Embedding model: 384 vs 768 dimensions
@@ -201,3 +213,7 @@ New heads (e.g. topic, language, urgency) only need to:
 3. Be registered in the pipeline and optionally in the API response.
 
 No retraining of the embedding model is required.
+
+## Motivation
+
+This repo is a small, self-contained project for learning ML basics: you can run it on a personal machine without cloud spend. Many tutorials stop short of hands-on work because of cost or complexity; here you get a ready-made pipeline (data download, training, and an API) so you can experiment with intent classification, embeddings, and lightweight heads for free or near-free.

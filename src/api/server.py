@@ -1,5 +1,5 @@
 """
-FastAPI service: POST /analyze with message (+ optional previous_agent).
+FastAPI service: infer-with-entity-id (extract entity IDs + inference), infer-without-entity-id, extract-entity-id.
 Load all models once at startup.
 """
 
@@ -18,7 +18,7 @@ class MessageRequest(BaseModel):
     previous_agent: Optional[str] = None
 
 
-class AnalyzeRequest(MessageRequest):
+class InferWithEntityIdRequest(MessageRequest):
     include_embedding: bool = False  # when True, response includes embedding vector
 
 # Load pipeline once at startup
@@ -44,28 +44,28 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Multi-Head NLP Router", lifespan=lifespan)
 
 
-@app.post("/preprocess")
-def preprocess_only(body: MessageRequest):
+@app.post("/extract-entity-id")
+def extract_entity_id(body: MessageRequest):
     """
-    Preprocessing-only endpoint.
+    Extract entity IDs only (no ML inference).
     Request: { "message": "..." }
-    Response: extracted entities like formId, accountId, dateRange, ...
+    Response: { "entityIds": { "formId"?, "accountId"?, "orgId"?, "fieldId"?, "mergeId"?, "dateRange"? } }
     """
     message = body.message or ""
-    return preprocess(message)
+    return {"entityIds": preprocess(message)}
 
 
-@app.post("/infer")
-def infer_only(body: MessageRequest):
+@app.post("/infer-without-entity-id")
+def infer_without_entity_id(body: MessageRequest):
     """
-    Inference-only endpoint (NO preprocessing).
+    Inference only (no entity extraction). Response has no entityIds.
     Request: { "message": "...", "previous_agent": "..." (optional) }
     Response: intent, confidence, sentiment, moderation, emotion, ...
     """
     message = body.message or ""
     previous_agent = body.previous_agent
     result = get_pipeline().process(message, previous_agent, context=None)
-    out = {
+    return {
         "intent": result["intent"],
         "confidence": result["intent_confidence"],
         "intent_raw": result.get("intent_raw", result["intent"]),
@@ -76,20 +76,19 @@ def infer_only(body: MessageRequest):
         "emotion": result.get("emotion", "optimism"),
         "emotion_confidence": result.get("emotion_confidence", 0.0),
     }
-    return out
 
 
-@app.post("/analyze")
-def analyze(body: AnalyzeRequest):
+@app.post("/infer-with-entity-id")
+def infer_with_entity_id(body: InferWithEntityIdRequest):
     """
-    Full pipeline: preprocessing + inference.
+    Extract entity IDs from the message, then run inference; entity IDs are passed as context
+    and returned in entityIds. Response = inference fields + entityIds.
     Request: { "message": "...", "previous_agent": "..." (optional), "include_embedding": false (optional) }
-    Response: inference outputs plus any extracted entities.
     """
     message = body.message or ""
     previous_agent = body.previous_agent
-    ctx = preprocess(message)
-    result = get_pipeline().process(message, previous_agent, context=ctx)
+    entity_ids = preprocess(message)
+    result = get_pipeline().process(message, previous_agent, context=entity_ids)
     out = {
         "intent": result["intent"],
         "confidence": result["intent_confidence"],
@@ -100,11 +99,8 @@ def analyze(body: AnalyzeRequest):
         "toxicity": result.get("toxicity", 0.0),
         "emotion": result.get("emotion", "optimism"),
         "emotion_confidence": result.get("emotion_confidence", 0.0),
+        "entityIds": entity_ids,
     }
-    # Append any preprocessing keys (formId, dateRange, etc.)
-    for k, v in ctx.items():
-        if k not in out:
-            out[k] = v
     if body.include_embedding:
         out["embedding"] = result.get("embedding", [])
     return out

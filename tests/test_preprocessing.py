@@ -1,4 +1,4 @@
-"""Tests for preprocessing module and API endpoints."""
+"""Tests for preprocessing module and extract-entity-id / infer endpoints."""
 
 from fastapi.testclient import TestClient
 
@@ -18,33 +18,32 @@ def test_extract_ids_and_date_range():
     assert dr is None or dr.startswith("-")  # simple sanity
 
 
-def test_preprocess_endpoint():
-    r = client.post("/preprocess", json={"message": "form id 42 for last 7 days"})
+def test_extract_entity_id_endpoint():
+    r = client.post("/extract-entity-id", json={"message": "form id 42 for last 7 days"})
     assert r.status_code == 200
     data = r.json()
-    assert data.get("formId") == 42
-    # dateRange should be something like "-7day"
-    assert "dateRange" in data
+    assert "entityIds" in data
+    assert data["entityIds"].get("formId") == 42
+    assert "dateRange" in data["entityIds"]
 
 
-def test_infer_endpoint_no_preprocessing():
-    r = client.post("/infer", json={"message": "I need help with my last order", "previous_agent": "sales_bot"})
+def test_infer_without_entity_id_endpoint():
+    r = client.post("/infer-without-entity-id", json={"message": "I need help with my last order", "previous_agent": "sales_bot"})
     assert r.status_code == 200
     data = r.json()
-    # No guarantee about entities here, but core inference keys must exist
     assert "intent" in data
     assert "confidence" in data
     assert "sentiment" in data
     assert "moderation" in data
+    assert "entityIds" not in data
 
 
-def test_analyze_endpoint_merges_preprocessing_and_inference():
+def test_infer_with_entity_id_returns_entity_ids():
     msg = "I need a report for form id 999 for the last 7 days"
-    r = client.post("/analyze", json={"message": msg})
+    r = client.post("/infer-with-entity-id", json={"message": msg})
     assert r.status_code == 200
     data = r.json()
-    # Inference keys
     assert "intent" in data
     assert "confidence" in data
-    # Preprocessing keys merged at top level
-    assert data.get("formId") == 999 or "formId" in data  # allow for parsing differences
+    assert "entityIds" in data
+    assert data["entityIds"].get("formId") == 999 or "formId" in data["entityIds"]
